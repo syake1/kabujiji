@@ -6,13 +6,26 @@ import requests
 import google.generativeai as genai
 from datetime import datetime
 from pathlib import Path
+from datetime import timezone
+import json
+from result_store import load_snapshot, save_snapshot
 
 # --- 初期設定 ---
 st.set_page_config(page_title="アンチグラビティ・コア Pro+", layout="wide")
 
-if st.session_state.get('strategy_version') != 'bb_lower_v1':
-    st.session_state.analysis_results = None
-    st.session_state.strategy_version = 'bb_lower_v1'
+STRATEGY_VERSION = 'bb_lower_v1'
+try:
+    storage_token = st.secrets.get('GITHUB_TOKEN', '')
+except (FileNotFoundError, KeyError):
+    storage_token = ''
+
+if 'result_loaded' not in st.session_state:
+    previous, location, load_error = load_snapshot(storage_token)
+    st.session_state.analysis_results = pd.DataFrame(previous['rows']) if previous else None
+    st.session_state.result_snapshot = previous
+    st.session_state.save_location = location
+    st.session_state.load_error = load_error
+    st.session_state.result_loaded = True
 
 # --- サイドバー ---
 with st.sidebar:
@@ -42,8 +55,11 @@ with st.sidebar:
 その他は加点式。8点以上かつ200日線条件を満たす銘柄を買い候補にします。
     """)
     st.markdown("---")
-    if st.button("🔄 全データをリセット"):
-        st.session_state.analysis_results = None
+    st.caption("分析結果は自動保存し、開き直したときに復元します。")
+    if not storage_token:
+        st.warning("永続保存が未設定です。管理者がGITHUB_TOKENを設定するまでは一時保存のみです。")
+    if st.button("🔄 保存結果を読み直す"):
+        st.session_state.pop('result_loaded', None)
         st.rerun()
 
 # ================================================================
@@ -261,6 +277,7 @@ def analyze_stock(ticker_code, company_name,
             "会社名":     company_name,
             "判定":       status,
             "スコア":     score,
+            "データ基準日": str(hist.index[-1].date()),
             "現在値":     round(current_price, 1),
             "200日乖離":  f"{round(diff_pct, 2)}%",
             "RSI(14)":    round(rsi, 1),
@@ -375,15 +392,56 @@ with col_b:
                         results.append(res)
                     bar.progress((i + 1) / len(t_list))
                 status_txt.text("✅ 完了！")
-                st.session_state.analysis_results = pd.DataFrame(results)
-                st.session_state.scan_completed_at = datetime.now().isoformat()
-                st.session_state.discord_sent_at = None
+                if results:
+                    frame = pd.DataFrame(results)
+                    snapshot = {
+                        'schema_version': 1, 'strategy_version': STRATEGY_VERSION,
+                        'saved_at': datetime.now(timezone.utc).isoformat(),
+                        'settings': {'rsi_min': rsi_min, 'rsi_max': rsi_max,
+                                     'ma200_range': ma200_range, 'vol_mult': vol_mult,
+                                     'stop_pct': stop_pct, 'target_pct': target_pct},
+                        'target_count': len(t_list), 'analyzed_count': len(results),
+                        'unavailable_count': len(t_list) - len(results),
+                        'rows': json.loads(frame.to_json(orient='records', force_ascii=False))}
+                    st.session_state.analysis_results = frame
+                    st.session_state.result_snapshot = snapshot
+                    st.session_state.discord_sent_at = None
+                    try:
+                        st.session_state.save_location = save_snapshot(snapshot, storage_token)
+                    except Exception:
+                        st.session_state.save_location = 'unsaved'
+                        st.error("結果の保存に失敗しました。表示中の結果は閉じると失われる可能性があります。前回の保存結果は残しています。")
+                else:
+                    st.warning("今回は解析できた銘柄が0件でした。前回の保存結果を残します。株価の取得制限や履歴不足を確認してください。")
 
 # ================================================================
 # 結果表示
 # ================================================================
 if st.session_state.analysis_results is not None:
     res_df = st.session_state.analysis_results
+    snapshot = st.session_state.get('result_snapshot')
+    if snapshot:
+        saved_at = pd.Timestamp(snapshot['saved_at']).tz_convert('Asia/Tokyo').strftime('%Y年%m月%d日 %H:%M')
+        st.info(f"前回の分析結果：{saved_at} ｜ 解析 {snapshot['analyzed_count']}/{snapshot['target_count']}銘柄 ｜ 未解析 {snapshot['unavailable_count']}銘柄")
+        dates = sorted({str(row.get('データ基準日')) for row in snapshot['rows'] if row.get('データ基準日')})
+        if dates:
+            st.caption("株価の基準日：" + '、'.join(dates) + " ｜ 保存結果です。当日の買いサインとは限りません。")
+        with st.expander("この結果を計算した条件"):
+            st.json(snapshot.get('settings', {}))
+        if snapshot['strategy_version'] != STRATEGY_VERSION:
+            st.warning("以前の判定方式の結果です。新しい条件では再分析してください。")
+        if st.session_state.get('save_location') == 'github':
+            st.caption("✅ 保存済み：スマホで開き直しても復元できます。")
+        elif st.session_state.get('save_location') == 'local':
+            st.warning("一時保存のみです。アプリの再起動や更新で失われる可能性があります。")
+        if st.session_state.get('save_location') == 'unsaved' and st.button("💾 表示中の結果を再保存"):
+            try:
+                st.session_state.save_location = save_snapshot(snapshot, storage_token)
+                st.rerun()
+            except Exception:
+                st.error("保存できませんでした。前回の保存結果は変更していません。")
+        if st.session_state.get('load_error'):
+            st.warning("保存先の読み込みに失敗しました。一時保存があれば表示しています。")
     if res_df.empty:
         st.warning("解析結果は0件です。CSVの銘柄コード、価格データの取得状況、必要な履歴を確認してください。")
         st.stop()
@@ -420,7 +478,7 @@ if st.session_state.analysis_results is not None:
         st.dataframe(buy_only[[c for c in bt_cols if c in buy_only.columns]], use_container_width=True)
 
         if discord_webhook and st.button("📨 買い候補をDiscordへ送信"):
-            msg = "【🔥買いサイン点灯】\n" + "\n".join(
+            msg = f"【🔥買い候補 保存結果 {saved_at if snapshot else '日時不明'}】\n" + "\n".join(
                 [f"・{r['コード']} {r['会社名']} スコア{r['スコア']} BT勝率{r['BT勝率']}"
                  for _, r in buy_only.iterrows()])
             try:
