@@ -55,7 +55,7 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(requests.Timeout):
                 rs.save_snapshot(snapshot('2026-12-04T11:00:00+00:00'), 'secret-token')
         self.assertEqual(value, snapshot()); self.assertEqual(where, 'local'); self.assertTrue(error)
-        self.assertEqual(json.loads(rs.CACHE.read_text()), snapshot())
+        self.assertEqual(json.loads(rs.CACHE.read_text(encoding='utf-8')), snapshot())
 
     def test_older_scan_does_not_overwrite_newer_scan(self):
         newer = snapshot('2026-12-04T11:00:00+00:00')
@@ -66,6 +66,47 @@ class StoreTests(unittest.TestCase):
     def test_failed_verification_never_claims_saved(self):
         with patch.object(rs, 'read_remote', side_effect=[(None, None), (None, None)]), patch.object(rs.requests, 'put', return_value=Mock()):
             with self.assertRaises(ValueError): rs.save_snapshot(snapshot(), 'secret-token')
+
+    def test_partial_and_full_results_survive_independently(self):
+        full = snapshot()
+        partial = snapshot('2026-12-04T11:00:00+00:00')
+        partial.update(target_count=786, unavailable_count=785, scan_status='partial',
+                       diagnostics={'failures': [{'種別': 'rate_limit'}], 'unprocessed': 784})
+        self.assertEqual(rs.save_snapshot(full), 'local')
+        self.assertEqual(rs.save_snapshot(partial), 'local')
+        with patch.object(rs, 'read_remote', return_value=(None, None)):
+            self.assertEqual(rs.load_snapshot()[0], full)
+            self.assertEqual(rs.load_snapshot(slot='partial')[0], partial)
+        self.assertFalse(any('買い候補' in row['判定'] for row in full['rows']))
+
+    def test_all_failed_cannot_replace_previous_result(self):
+        rs.save_snapshot(snapshot())
+        failed = snapshot('2026-12-04T11:00:00+00:00')
+        failed.update(analyzed_count=0, unavailable_count=1, rows=[])
+        with patch.object(rs, 'read_remote') as remote:
+            with self.assertRaises(ValueError):
+                rs.save_snapshot(failed, 'secret-token')
+            remote.assert_not_called()
+        self.assertEqual(rs.read_local('full'), snapshot())
+
+    def test_401_fallback_reads_public_result_without_claiming_new_save(self):
+        unauthorized = requests.Response()
+        unauthorized.status_code = 401
+        public = Mock(status_code=200)
+        public.json.return_value = {
+            'content': base64.b64encode(json.dumps(snapshot()).encode()).decode(),
+            'sha': 'old',
+        }
+        with patch.object(rs.requests, 'get', side_effect=[unauthorized, public, unauthorized]) as get, \
+                patch.object(rs.requests, 'put') as put:
+            value, location, error = rs.load_snapshot('invalid-token')
+            self.assertEqual((value, location), (snapshot(), 'github'))
+            self.assertEqual(error.response.status_code, 401)
+            self.assertNotIn('Authorization', get.call_args.kwargs['headers'])
+            with self.assertRaises(requests.HTTPError):
+                rs.save_snapshot(snapshot('2026-12-04T11:00:00+00:00'), 'invalid-token')
+            put.assert_not_called()
+        self.assertEqual(rs.read_local('full'), snapshot())
 
     def test_malformed_snapshot_rejected(self):
         with self.assertRaises(ValueError): rs.save_snapshot({'rows': []})

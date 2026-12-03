@@ -1,33 +1,26 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import yfinance as yf
 import requests
 import google.generativeai as genai
 from datetime import datetime
 from pathlib import Path
 from datetime import timezone
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 import json
-from result_store import load_snapshot, save_snapshot, save_local
-from price_data import fetch_history, PriceDataError
+from result_store import load_snapshot, save_snapshot, save_local, saved_time, slot_for, SLOTS
+from price_data import confirmed_history, fetch_history, market_day, PriceDataError
 from collections import Counter
 
 # --- 初期設定 ---
-st.set_page_config(page_title="アンチグラビティ・コア Pro+", layout="wide")
+st.set_page_config(page_title="kabujiji", layout="wide")
 
 STRATEGY_VERSION = 'bb_lower_v1'
 try:
-    storage_token = st.secrets.get('GITHUB_TOKEN', '')
+    storage_token = str(st.secrets.get('GITHUB_TOKEN', '')).strip()
 except (FileNotFoundError, KeyError):
     storage_token = ''
-
-if 'result_loaded' not in st.session_state:
-    previous, location, load_error = load_snapshot(storage_token)
-    st.session_state.analysis_results = pd.DataFrame(previous['rows']) if previous else None
-    st.session_state.result_snapshot = previous
-    st.session_state.save_location = location
-    st.session_state.load_error = load_error
-    st.session_state.result_loaded = True
 
 def storage_failure_message(exc):
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
@@ -38,7 +31,9 @@ def storage_failure_message(exc):
             return "保存先への書き込みが許可されていません（HTTP 403）。GitHubの権限または利用制限を確認してください。"
         return f"保存先からエラーが返りました（HTTP {code}）。"
     if isinstance(exc, requests.Timeout):
-        return "保存先への通信が時間切れになりました。"
+        return "GitHub保存先への通信が時間切れになりました。"
+    if isinstance(exc, requests.ConnectionError):
+        return "GitHub保存先に接続できませんでした。"
     return f"保存先へ保存できませんでした（{type(exc).__name__}）。"
 
 
@@ -70,11 +65,10 @@ with st.sidebar:
 その他は加点式。8点以上かつ200日線条件を満たす銘柄を買い候補にします。
     """)
     st.markdown("---")
-    st.caption("分析結果は自動保存し、開き直したときに復元します。")
     if not storage_token:
         st.warning("永続保存が未設定です。管理者がGITHUB_TOKENを設定するまでは一時保存のみです。")
     if st.button("🔄 保存結果を読み直す"):
-        st.session_state.pop('result_loaded', None)
+        st.session_state.pop('storage_loaded', None)
         st.rerun()
 
 # ================================================================
@@ -204,9 +198,10 @@ def backtest(hist, stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult
 # メイン解析
 # ================================================================
 def analyze_stock(ticker_code, company_name,
-                  stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult):
+                  stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult,
+                  *, market, cache_only=False):
     try:
-        hist = fetch_history(ticker_code)
+        hist = confirmed_history(fetch_history(ticker_code, cache_only=cache_only), market)
         data_quality = dict(hist.attrs)
 
         hist['MA200']    = hist['Close'].rolling(200).mean()
@@ -233,8 +228,11 @@ def analyze_stock(ticker_code, company_name,
         bb_pos = ((current_price - float(latest['BB_lower'])) / bb_width * 100
                   if bb_width > 0 else np.nan)
 
-        if not np.isfinite(ma200):
-            raise PriceDataError('calculation', '有効な日足から200日線を計算できませんでした')
+        indicators = {'200日線': ma200, 'RSI': rsi, 'MACD': macd_val,
+                      'シグナル': sig_val, '出来高倍率': vol_ratio, 'BB位置': bb_pos}
+        invalid = [name for name, value in indicators.items() if not np.isfinite(value)]
+        if invalid:
+            raise PriceDataError('calculation', '指標を計算できませんでした：' + '、'.join(invalid))
         diff_pct = (current_price - ma200) / ma200 * 100
 
         # 直近3日以内にGCが発生していればOK
@@ -253,14 +251,23 @@ def analyze_stock(ticker_code, company_name,
             bb_pos, float(prev['Close']), float(latest['Open']),
             rsi_min, rsi_max, ma200_range, vol_mult)
 
-        if buy_signal:
-            status = "🔥 買い候補"
+        if buy_signal and data_quality['fresh']:
+            status = '🔥 買い候補'
         elif score >= 5:
-            status = "👀 監視"
-        elif current_price < ma200:
-            status = "⏳ 潜伏中"
+            status = '👀 監視'
         else:
-            status = "➖ 対象外"
+            status = '見送り'
+        missing = []
+        if not (current_price > ma200 and 0 <= diff_pct < ma200_range):
+            missing.append('200日線・乖離')
+        if not 0 <= bb_pos <= 25:
+            missing.append('BB下限付近')
+        if not (current_price > float(prev['Close']) and current_price > float(latest['Open'])):
+            missing.append('陽線・前日終値超え')
+        if score < 8:
+            missing.append(f'スコア8点（{score}点）')
+        if not data_quality['fresh']:
+            missing.append('最新の確定足')
 
         stop_price   = round(current_price * (1 - stop_pct  / 100), 1)
         target_price = round(current_price * (1 + target_pct / 100), 1)
@@ -269,19 +276,16 @@ def analyze_stock(ticker_code, company_name,
         bt = backtest(hist, stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult)
 
         # Optional fundamentals must not increase requests or discard valid prices.
-        div_yield, per, earnings_date = None, '未取得', '未取得'
-        if data_quality.get('missing_latest') and buy_signal:
-            status = "👀 監視"
-            reasons.append("最新足の価格欠損：過去の有効足による参考判定")
-
+        per, earnings_date = '未取得', '未取得'
         return {
             "コード":     ticker_code,
             "会社名":     company_name,
             "判定":       status,
             "スコア":     score,
             "データ基準日": str(hist.index[-1].date()),
-            "取得注意": (f"最新日{data_quality['requested_last_date']}の価格欠損。以前の有効足を表示" if data_quality.get('missing_latest') else
-                         f"欠損・不正行を{data_quality.get('dropped_rows', 0)}本除外" if data_quality.get('dropped_rows') else ""),
+            "取得注意": data_quality['notice'],
+            "不足条件": ' / '.join(missing) or 'なし',
+            "最新確定足": data_quality['fresh'],
             "現在値":     round(current_price, 1),
             "200日乖離":  f"{round(diff_pct, 2)}%",
             "RSI(14)":    round(rsi, 1),
@@ -309,15 +313,250 @@ def analyze_stock(ticker_code, company_name,
 # ================================================================
 # メイン画面
 # ================================================================
-st.title("🚀 アンチグラビティ・コア Pro+")
-st.caption("BB下限の押し目版 ｜ Stocknote保存銘柄で分析")
-st.caption("BB下限付近（−2σ〜−1σ）で、陽線・前日終値超えを確認。BB中央より上では買い候補にしません。")
+@st.cache_resource
+def scan_lock():
+    return Lock()
 
-col_a, col_b = st.columns(2)
 
-# AI ニュース分析
-with col_a:
-    st.subheader("📰 AI 投資判断")
+def run_scan(tickers, settings, market):
+    results, failures = [], []
+    unprocessed = 0
+    paused = ''
+    network_errors = 0
+    bar = st.progress(0)
+    for i, (code, name) in enumerate(tickers, 1):
+        bar.progress(i / len(tickers), text=f'{i}/{len(tickers)}　{code} {name}')
+        try:
+            results.append(analyze_stock(code, name, **settings, market=market, cache_only=bool(paused)))
+            network_errors = 0
+        except PriceDataError as exc:
+            if exc.kind == 'unprocessed':
+                unprocessed += 1
+                if not paused:
+                    paused = '取得元の回数制限中。取得済みデータを確認しました。'
+                continue
+            if exc.kind == 'network':
+                network_errors += 1
+            else:
+                network_errors = 0
+            if exc.kind == 'rate_limit':
+                paused = str(exc)
+            elif network_errors >= 3:
+                paused = '通信失敗が3件続いたため新規取得を停止し、取得済みデータを確認しました。'
+            if exc.kind in ('rate_limit', 'network'):
+                try:
+                    row = analyze_stock(code, name, **settings, market=market, cache_only=True)
+                except PriceDataError:
+                    pass
+                else:
+                    row['取得注意'] = ' ／ '.join(filter(None, (str(exc), row['取得注意'])))
+                    results.append(row)
+                    continue
+            failures.append({'コード': code, '会社名': name, '種別': exc.kind, '理由': str(exc)})
+    bar.empty()
+    return results, {
+        'target': len(tickers), 'success': len(results), 'failures': failures,
+        'unprocessed': unprocessed, 'stale': sum(not row['最新確定足'] for row in results),
+        'paused': paused,
+    }
+
+
+def show_diagnostics(diagnostics):
+    failures = diagnostics.get('failures', [])
+    st.write(f"対象 {diagnostics['target']} ｜ 成功 {diagnostics['success']} ｜ "
+             f"失敗 {len(failures)} ｜ 未処理 {diagnostics['unprocessed']}")
+    if diagnostics.get('stale'):
+        st.warning(f"成功のうち {diagnostics['stale']}銘柄は確定足の取得待ち。使用した株価基準日は一覧に表示します。")
+    if diagnostics.get('paused'):
+        st.warning(diagnostics['paused'])
+    if failures:
+        with st.expander('失敗理由と対象銘柄'):
+            for reason, count in Counter(item['理由'] for item in failures).items():
+                st.write(f'{count}銘柄　{reason}')
+            st.dataframe(pd.DataFrame(failures), width='stretch', hide_index=True, alt='銘柄ごとの取得・計算失敗の理由')
+
+
+def persist(snapshot):
+    error = None
+    try:
+        location = save_snapshot(snapshot, storage_token)
+    except (requests.RequestException, OSError, ValueError, KeyError) as exc:
+        error = storage_failure_message(exc)
+        try:
+            save_local(snapshot)
+            location = 'local'
+        except (OSError, ValueError):
+            location = 'unsaved'
+    st.session_state.results[slot_for(snapshot)] = (snapshot, location, error)
+
+
+def load_results():
+    results = st.session_state.setdefault('results', {})
+    errors = []
+    with ThreadPoolExecutor(max_workers=len(SLOTS)) as pool:
+        pending = [pool.submit(load_snapshot, storage_token, slot=slot) for slot in SLOTS]
+        for request in pending:
+            snapshot, location, error = request.result()
+            if error:
+                errors.append(storage_failure_message(error))
+            if snapshot and snapshot['analyzed_count']:
+                key = slot_for(snapshot)
+                current = results.get(key)
+                if (current is None or saved_time(snapshot) > saved_time(current[0])
+                        or (snapshot == current[0] and location == 'github')):
+                    results[key] = (snapshot, location, None)
+    st.session_state.storage_loaded = True
+    st.session_state.storage_errors = list(dict.fromkeys(errors))
+
+
+st.title('kabujiji')
+market = market_day()
+st.caption(f'東証 {market.state} ｜ 最新の確定足の基準日 {market.session}（日本時間）')
+if 'storage_loaded' not in st.session_state:
+    load_results()
+for error in st.session_state.storage_errors:
+    st.warning(error)
+
+results_area = st.container()
+saved_path = Path(__file__).resolve().parent / 'data' / 'stocknote_universe.csv'
+with st.expander('別の銘柄を分析する（CSV）'):
+    files = st.file_uploader('SBIのCSVをアップロード（複数可）', type=['csv'], accept_multiple_files=True)
+frames = []
+try:
+    for file in files:
+        try:
+            frames.append(pd.read_csv(file, dtype=str, encoding='cp932'))
+        except UnicodeDecodeError:
+            file.seek(0)
+            frames.append(pd.read_csv(file, dtype=str, encoding='utf-8-sig'))
+    if not files:
+        frames.append(pd.read_csv(saved_path, dtype=str, encoding='utf-8-sig'))
+    universe = pd.concat(frames, ignore_index=True)
+    code_col = next(c for c in universe.columns if 'コード' in c)
+    name_col = next(c for c in universe.columns if '銘柄名' in c)
+    selection = universe[[code_col, name_col]].dropna().copy()
+    selection[code_col] = selection[code_col].str.strip().str.upper()
+    tickers = list(selection.drop_duplicates(code_col).itertuples(index=False, name=None))
+except (OSError, ValueError, StopIteration) as exc:
+    st.error(f'銘柄一覧を読み込めませんでした（{type(exc).__name__}）')
+    tickers = []
+
+if tickers:
+    st.caption(f"{'CSVから読み込んだ' if files else 'Stocknoteから取り込んだ'}{len(tickers)}銘柄"
+               + ('' if files else ' ｜ ファイル選択なしで分析できます'))
+    if st.button('分析', type='primary', key='run_scan', width='stretch'):
+        lock = scan_lock()
+        if not lock.acquire(blocking=False):
+            st.info('別の分析を実行中です。終了後に保存結果を読み直してください。')
+        else:
+            try:
+                settings = dict(rsi_min=rsi_min, rsi_max=rsi_max, ma200_range=ma200_range,
+                                vol_mult=vol_mult, stop_pct=stop_pct, target_pct=target_pct)
+                rows, diagnostics = run_scan(tickers, settings, market)
+                st.session_state.last_scan = diagnostics
+                if rows:
+                    partial = len(rows) != len(tickers) or bool(diagnostics['stale'])
+                    snapshot = {
+                        'schema_version': 1, 'strategy_version': STRATEGY_VERSION,
+                        'saved_at': datetime.now(timezone.utc).isoformat(), 'settings': settings,
+                        'scope': 'upload' if files else 'stocknote',
+                        'market_session': market.session, 'market_state': market.state,
+                        'target_count': len(tickers), 'analyzed_count': len(rows),
+                        'unavailable_count': len(tickers) - len(rows),
+                        'scan_status': 'partial' if partial else 'complete',
+                        'diagnostics': diagnostics, 'rows': rows,
+                    }
+                    persist(snapshot)
+                    st.session_state.result_choice = slot_for(snapshot)
+            finally:
+                lock.release()
+
+if diagnostics := st.session_state.get('last_scan'):
+    if not diagnostics['success']:
+        st.error('分析失敗。前回結果を保持しています。')
+    elif diagnostics['success'] != diagnostics['target'] or diagnostics['stale']:
+        st.warning('一部成功。解析できた範囲を結果に表示しました。')
+    else:
+        st.success('正常終了')
+    show_diagnostics(diagnostics)
+
+LABELS = {'full': '全体結果', 'partial': '一部結果', 'upload': 'アップロード銘柄の結果'}
+available = st.session_state.results
+with results_area:
+    st.subheader('前回結果')
+    if not available:
+        st.caption('復元できる分析結果はありません。')
+    for key, (snapshot, location, _) in sorted(available.items(), key=lambda item: saved_time(item[1][0]), reverse=True):
+        stamp = saved_time(snapshot).astimezone(pd.Timestamp.now(tz='Asia/Tokyo').tz).strftime('%Y-%m-%d %H:%M')
+        label = {'github': 'GitHubに保存済み', 'local': '一時保存', 'unsaved': '未保存'}[location]
+        st.write(f"{LABELS[key]}　{stamp}（日本時間） ｜ {snapshot['analyzed_count']}/{snapshot['target_count']}銘柄 ｜ {label}")
+
+if available:
+    ordered = sorted(available, key=lambda key: saved_time(available[key][0]), reverse=True)
+    choice = st.selectbox('表示する結果', ordered, format_func=LABELS.get, key='result_choice')
+    snapshot, location, save_error = available[choice]
+    dates = sorted({row['データ基準日'] for row in snapshot['rows'] if row.get('データ基準日')})
+    if dates:
+        st.caption('株価基準日　' + (dates[0] if len(dates) == 1 else f'{dates[0]}〜{dates[-1]}'))
+    if snapshot.get('diagnostics') != st.session_state.get('last_scan'):
+        if snapshot.get('diagnostics'):
+            show_diagnostics(snapshot['diagnostics'])
+        else:
+            st.write(f"解析成功 {snapshot['analyzed_count']} ｜ 未解析 {snapshot['unavailable_count']}（旧形式）")
+    if location != 'github':
+        st.warning('GitHub未保存。再起動や再配置の前に再保存またはダウンロードしてください。')
+        if save_error:
+            st.error(save_error)
+        if st.button('表示中の結果を再保存'):
+            persist(snapshot)
+            st.rerun()
+    st.download_button('結果JSONをダウンロード', json.dumps(snapshot, ensure_ascii=False, indent=2),
+                       file_name='kabujiji_analysis.json', mime='application/json', on_click='ignore')
+    with st.expander('分析条件'):
+        st.json(snapshot.get('settings', {}))
+
+    res_df = pd.DataFrame(snapshot['rows'])
+    buy = res_df['判定'].eq('🔥 買い候補')
+    valid = (res_df.get('最新確定足', pd.Series(False, index=res_df.index)).eq(True)
+             & res_df.get('データ基準日', pd.Series('', index=res_df.index)).eq(market.session))
+    res_df.loc[buy & ~valid, '判定'] = '👀 監視'
+    if (buy & ~valid).any():
+        st.caption('保存時の買い候補のうち、基準日が古いか確定足の確認情報がない銘柄は監視として表示します。')
+    res_df['判定'] = res_df['判定'].replace({'⏳ 潜伏中': '見送り', '➖ 対象外': '見送り'})
+    buy_only = res_df.loc[buy & valid]
+    st.subheader(f'買い候補 {len(buy_only)}件')
+    st.caption(f'買い判定の対象は {market.session} の確定足です。')
+    cols = ['コード', '会社名', '判定', 'データ基準日', '根拠', '不足条件', '取得注意']
+    table_options = {'width': 'stretch', 'hide_index': True, 'column_config': {'チャート': st.column_config.LinkColumn('チャート')}}
+    if buy_only.empty:
+        st.info('表示中の結果に、最新の確定足で買い条件を満たした銘柄はありません。')
+    else:
+        buy_only = buy_only.sort_values('スコア', ascending=False)
+        st.dataframe(buy_only, alt='最新確定足で買い条件を満たした銘柄と根拠', column_order=[c for c in cols if c in buy_only], **table_options)
+        with st.expander('買い候補の参考バックテスト'):
+            st.caption('手数料・スリッページ・窓開けは未反映です。')
+            bt_cols = ['コード', '会社名', 'BT勝率', 'BT平均損益', 'BT取引数', 'BT最大DD', 'RRレシオ']
+            st.dataframe(buy_only[[c for c in bt_cols if c in buy_only]], width='stretch', hide_index=True,
+                         alt='買い候補の参考バックテスト成績')
+        if discord_webhook and st.button('買い候補をDiscordへ送信'):
+            lines = [f"・{r['コード']} {r.get('会社名', '')} スコア{r['スコア']} BT勝率{r.get('BT勝率', '-')}"
+                     for _, r in buy_only.iterrows()]
+            try:
+                response = requests.post(discord_webhook, json={'content': f'買い候補 {market.session}\n' + '\n'.join(lines)}, timeout=15)
+                response.raise_for_status()
+                st.success('Discordへ送信しました')
+            except requests.RequestException:
+                st.error('Discordへの送信に失敗しました。Webhookと通信状況を確認してください。')
+
+    st.subheader('解析結果一覧')
+    categories = ['すべて', '🔥 買い候補', '👀 監視', '見送り']
+    category = st.segmented_control('判定で絞り込む', categories, default='すべて') or 'すべて'
+    visible = res_df if category == 'すべて' else res_df.loc[res_df['判定'].eq(category)]
+    st.dataframe(visible, alt='銘柄の判定、株価基準日、根拠と不足条件', column_order=[c for c in cols if c in visible] + ['スコア', 'チャート'], **table_options)
+    with st.expander('株価・指標の詳細'):
+        st.dataframe(visible, alt='解析した銘柄の株価、指標、バックテスト成績', **table_options)
+
+with st.expander("AI 投資判断"):
     news_input = st.text_area("ニュースをペースト", height=150)
     if st.button("AI分析を実行"):
         if not gemini_key:
@@ -351,233 +590,4 @@ with col_a:
                         st.success("分析完了！")
                         st.info(res.text)
             except Exception as e:
-                st.error(f"AI解析エラー: {e}")
-
-# 銘柄スキャン
-with col_b:
-    st.subheader("📊 銘柄一括スキャン")
-    files = st.file_uploader("SBIのCSVをアップロード（複数可）", type=['csv'], accept_multiple_files=True)
-    saved_path = Path(__file__).resolve().parent / "data" / "stocknote_universe.csv"
-    if not files and saved_path.is_file():
-        st.info("Stocknoteの保存銘柄を読み込み済みです。CSVを選ばずに分析できます。")
-    if files or saved_path.is_file():
-        dfs = []
-        for file in files:
-            file.seek(0)
-            try:
-                dfs.append(pd.read_csv(file, encoding='shift-jis'))
-            except:
-                file.seek(0)
-                dfs.append(pd.read_csv(file, encoding='utf-8'))
-        if not files:
-            dfs.append(pd.read_csv(saved_path, dtype=str, encoding="utf-8-sig"))
-        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["コード"] if not files else None)
-        if not files:
-            st.caption(f"📂 Stocknoteの保存銘柄 {len(df)}銘柄｜株価は分析時に取得します")
-        else:
-            st.caption(f"📂 {len(files)}ファイル合計 {len(df)}銘柄を読み込みました")
-
-        c_col = [c for c in df.columns if 'コード' in c]
-        n_col = [c for c in df.columns if '銘柄名' in c]
-
-        if not c_col or not n_col:
-            st.error(f"⚠️ CSVに「コード」「銘柄名」列が見つかりません。検出された列: {list(df.columns)}")
-        else:
-            t_list = df[[c_col[0], n_col[0]]].dropna()
-            with st.expander("株価取得の接続確認"):
-                if st.button("キユーピー2809の価格取得を確認"):
-                    try:
-                        check = fetch_history('2809')
-                        st.success(f"価格取得成功：有効な日足{len(check)}本 ／ 基準日 {check.index[-1].date()}")
-                        if check.attrs.get('missing_latest'):
-                            st.warning(f"最新日{check.attrs['requested_last_date']}の価格が欠損しています。以前の有効足を使用します。")
-                    except PriceDataError as exc:
-                        st.error(str(exc))
-            if st.button(f"🚀 {len(t_list)}銘柄を一括解析（バックテスト込み）"):
-                results    = []
-                failures = []
-                processed = 0
-                stopped = False
-                consecutive_failures = 0
-                bar        = st.progress(0)
-                status_txt = st.empty()
-                for i, (idx, row) in enumerate(t_list.iterrows()):
-                    code = str(row[c_col[0]])
-                    name = str(row[n_col[0]])
-                    status_txt.text(f"解析中... {code} {name} ({i+1}/{len(t_list)})")
-                    try:
-                        res = analyze_stock(code, name, stop_pct, target_pct,
-                                            rsi_min, rsi_max, ma200_range, vol_mult)
-                        results.append(res)
-                        consecutive_failures = 0
-                    except PriceDataError as exc:
-                        failures.append({'コード': code, '会社名': name, '種別': exc.kind, '理由': str(exc)})
-                        consecutive_failures += 1
-                        if exc.kind == 'rate_limit' or (exc.kind in ('network', 'empty', 'calculation') and consecutive_failures >= 3):
-                            stopped = True
-                    processed = i + 1
-                    bar.progress(processed / len(t_list))
-                    if stopped:
-                        break
-                if not results:
-                    status_txt.error("解析失敗：有効な結果を得られませんでした")
-                elif len(results) < len(t_list):
-                    status_txt.warning(f"一部のみ解析：{len(results)}/{len(t_list)}銘柄")
-                else:
-                    status_txt.success(f"解析完了：{len(results)}銘柄")
-                st.session_state.last_scan_diagnostics = {
-                    'target': len(t_list), 'processed': processed, 'success': len(results),
-                    'unprocessed': len(t_list) - processed, 'failures': failures}
-                if results:
-                    frame = pd.DataFrame(results)
-                    snapshot = {
-                        'schema_version': 1, 'strategy_version': STRATEGY_VERSION,
-                        'saved_at': datetime.now(timezone.utc).isoformat(),
-                        'settings': {'rsi_min': rsi_min, 'rsi_max': rsi_max,
-                                     'ma200_range': ma200_range, 'vol_mult': vol_mult,
-                                     'stop_pct': stop_pct, 'target_pct': target_pct},
-                        'target_count': len(t_list), 'analyzed_count': len(results),
-                        'unavailable_count': len(t_list) - len(results),
-                        'scan_status': 'complete' if len(results) == len(t_list) else 'partial',
-                        'diagnostics': st.session_state.last_scan_diagnostics,
-                        'rows': json.loads(frame.to_json(orient='records', force_ascii=False))}
-                    st.session_state.analysis_results = frame
-                    st.session_state.result_snapshot = snapshot
-                    st.session_state.discord_sent_at = None
-                    try:
-                        st.session_state.save_location = save_snapshot(snapshot, storage_token)
-                    except Exception as exc:
-                        st.session_state.save_error = storage_failure_message(exc)
-                        try:
-                            save_local(snapshot)
-                            st.session_state.save_location = 'local'
-                        except OSError:
-                            st.session_state.save_location = 'unsaved'
-                        st.error(st.session_state.save_error)
-                else:
-                    if st.session_state.analysis_results is not None:
-                        st.warning("解析に失敗したため、前回の保存結果を表示します。今回の買い判定ではありません。")
-                    else:
-                        st.error("保存済みの結果もありません。下の取得診断に失敗理由を表示します。")
-
-diagnostics = st.session_state.get('last_scan_diagnostics')
-if diagnostics:
-    st.subheader("株価取得と解析の診断")
-    st.write(f"対象 {diagnostics['target']} ／ 解析成功 {diagnostics['success']} ／ 失敗 {len(diagnostics['failures'])} ／ 未処理 {diagnostics['unprocessed']}")
-    if diagnostics['failures']:
-        counts = Counter(item['理由'] for item in diagnostics['failures'])
-        for reason, count in counts.items():
-            st.write(f"{reason}：{count}銘柄")
-        with st.expander("解析できなかった銘柄"):
-            st.dataframe(pd.DataFrame(diagnostics['failures']), use_container_width=True)
-
-# ================================================================
-# 結果表示
-# ================================================================
-if st.session_state.analysis_results is not None:
-    res_df = st.session_state.analysis_results
-    snapshot = st.session_state.get('result_snapshot')
-    if snapshot:
-        saved_at = pd.Timestamp(snapshot['saved_at']).tz_convert('Asia/Tokyo').strftime('%Y年%m月%d日 %H:%M')
-        st.info(f"前回の分析結果：{saved_at} ｜ 解析 {snapshot['analyzed_count']}/{snapshot['target_count']}銘柄 ｜ 未解析 {snapshot['unavailable_count']}銘柄")
-        dates = sorted({str(row.get('データ基準日')) for row in snapshot['rows'] if row.get('データ基準日')})
-        if dates:
-            st.caption("株価の基準日：" + '、'.join(dates) + " ｜ 保存結果です。当日の買いサインとは限りません。")
-        if snapshot.get('scan_status') == 'partial':
-            st.warning("一部の銘柄だけの保存結果です。全786銘柄の結果ではありません。")
-        with st.expander("この結果を計算した条件"):
-            st.json(snapshot.get('settings', {}))
-        if snapshot['strategy_version'] != STRATEGY_VERSION:
-            st.warning("以前の判定方式の結果です。新しい条件では再分析してください。")
-        if st.session_state.get('save_location') == 'github':
-            st.caption("✅ 保存済み：スマホで開き直しても復元できます。")
-        elif st.session_state.get('save_location') == 'local':
-            st.warning("一時保存のみです。アプリの再起動や更新で失われる可能性があります。")
-        if st.session_state.get('save_location') in ('unsaved', 'local') and st.button("💾 表示中の結果を再保存"):
-            try:
-                st.session_state.save_location = save_snapshot(snapshot, storage_token)
-                st.rerun()
-            except Exception as exc:
-                try:
-                    save_local(snapshot)
-                    st.session_state.save_location = 'local'
-                except OSError:
-                    st.session_state.save_location = 'unsaved'
-                st.error(storage_failure_message(exc))
-        st.download_button("📥 この分析結果を保存", json.dumps(snapshot, ensure_ascii=False, indent=2),
-                           file_name="kabujiji_analysis.json", mime="application/json")
-        if st.session_state.get('load_error'):
-            st.warning("保存先の読み込みに失敗しました。一時保存があれば表示しています。")
-    if res_df.empty:
-        st.warning("解析結果は0件です。CSVの銘柄コード、価格データの取得状況、必要な履歴を確認してください。")
-        st.stop()
-
-    st.markdown("---")
-
-    # 買い候補
-    st.header("🔥 【厳選】買い候補")
-    buy_only = res_df[res_df['判定'] == "🔥 買い候補"].copy()
-
-    def parse_pct(x):
-        try:
-            return float(str(x).replace('%', ''))
-        except:
-            return 0.0
-
-    if not buy_only.empty:
-        buy_only['_win'] = buy_only['BT勝率'].apply(parse_pct)
-        buy_only = buy_only.sort_values(['_win', 'スコア'], ascending=False).drop(columns=['_win'])
-        st.dataframe(
-            buy_only,
-            use_container_width=True,
-            column_config={
-                "チャート":   st.column_config.LinkColumn("チャート"),
-                "損切り価格": st.column_config.NumberColumn("損切り💀", format="%.1f"),
-                "利確価格":   st.column_config.NumberColumn("利確🎯",   format="%.1f"),
-                "スコア":     st.column_config.ProgressColumn("スコア", min_value=0, max_value=10),
-            }
-        )
-
-        st.subheader("📈 BB下限ルールの参考バックテスト")
-        st.caption("現在の買い条件で計算します。手数料・スリッページ・窓開けは未反映で、実運用の期待勝率ではありません。新ルールの収益性は未検証です。")
-        bt_cols = ['コード', '会社名', 'BT勝率', 'BT平均損益', 'BT取引数', 'BT最大DD', 'RRレシオ', '根拠']
-        st.dataframe(buy_only[[c for c in bt_cols if c in buy_only.columns]], use_container_width=True)
-
-        if discord_webhook and st.button("📨 買い候補をDiscordへ送信"):
-            msg = f"【🔥買い候補 保存結果 {saved_at if snapshot else '日時不明'}】\n" + "\n".join(
-                [f"・{r['コード']} {r['会社名']} スコア{r['スコア']} BT勝率{r['BT勝率']}"
-                 for _, r in buy_only.iterrows()])
-            try:
-                response = requests.post(discord_webhook, json={"content": msg}, timeout=15)
-                response.raise_for_status()
-                st.session_state.discord_sent_at = datetime.now().isoformat()
-                st.success("Discordへ送信しました")
-            except requests.RequestException:
-                st.error("Discordへの送信に失敗しました。Webhookと通信状況を確認してください。")
-    else:
-        st.info("現在、BB下限付近の買い条件を満たす銘柄はありません。")
-
-    # 監視銘柄
-    st.markdown("---")
-    st.subheader("👀 監視銘柄（条件もう一歩）")
-    watch = res_df[res_df['判定'] == "👀 監視"].sort_values('スコア', ascending=False)
-    if not watch.empty:
-        st.dataframe(watch, use_container_width=True,
-                     column_config={"チャート": st.column_config.LinkColumn("チャート")})
-    else:
-        st.write("監視銘柄もありません。")
-
-    # 統計
-    st.markdown("---")
-    st.subheader("📊 スキャン統計")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("解析銘柄数",    len(res_df))
-    c2.metric("🔥 買い候補",  len(res_df[res_df['判定'] == "🔥 買い候補"]))
-    c3.metric("👀 監視",       len(res_df[res_df['判定'] == "👀 監視"]))
-    c4.metric("⏳ 潜伏中",     len(res_df[res_df['判定'] == "⏳ 潜伏中"]))
-
-    # 全銘柄
-    st.markdown("---")
-    st.subheader("📋 全銘柄一覧")
-    st.dataframe(res_df, use_container_width=True,
-                 column_config={"チャート": st.column_config.LinkColumn("チャート")})
+                st.error(f"AI解析エラー（{type(e).__name__}）")
