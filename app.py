@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from datetime import timezone
 import json
-from result_store import load_snapshot, save_snapshot
+from result_store import load_snapshot, save_snapshot, save_local
 from price_data import fetch_history, PriceDataError
 from collections import Counter
 
@@ -28,6 +28,19 @@ if 'result_loaded' not in st.session_state:
     st.session_state.save_location = location
     st.session_state.load_error = load_error
     st.session_state.result_loaded = True
+
+def storage_failure_message(exc):
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        if code == 401:
+            return "保存先の認証が切れています（HTTP 401）。StreamlitのGITHUB_TOKENの更新が必要です。"
+        if code == 403:
+            return "保存先への書き込みが許可されていません（HTTP 403）。GitHubの権限または利用制限を確認してください。"
+        return f"保存先からエラーが返りました（HTTP {code}）。"
+    if isinstance(exc, requests.Timeout):
+        return "保存先への通信が時間切れになりました。"
+    return f"保存先へ保存できませんでした（{type(exc).__name__}）。"
+
 
 # --- サイドバー ---
 with st.sidebar:
@@ -433,9 +446,14 @@ with col_b:
                     st.session_state.discord_sent_at = None
                     try:
                         st.session_state.save_location = save_snapshot(snapshot, storage_token)
-                    except Exception:
-                        st.session_state.save_location = 'unsaved'
-                        st.error("結果の保存に失敗しました。表示中の結果は閉じると失われる可能性があります。前回の保存結果は残しています。")
+                    except Exception as exc:
+                        st.session_state.save_error = storage_failure_message(exc)
+                        try:
+                            save_local(snapshot)
+                            st.session_state.save_location = 'local'
+                        except OSError:
+                            st.session_state.save_location = 'unsaved'
+                        st.error(st.session_state.save_error)
                 else:
                     if st.session_state.analysis_results is not None:
                         st.warning("解析に失敗したため、前回の保存結果を表示します。今回の買い判定ではありません。")
@@ -475,12 +493,19 @@ if st.session_state.analysis_results is not None:
             st.caption("✅ 保存済み：スマホで開き直しても復元できます。")
         elif st.session_state.get('save_location') == 'local':
             st.warning("一時保存のみです。アプリの再起動や更新で失われる可能性があります。")
-        if st.session_state.get('save_location') == 'unsaved' and st.button("💾 表示中の結果を再保存"):
+        if st.session_state.get('save_location') in ('unsaved', 'local') and st.button("💾 表示中の結果を再保存"):
             try:
                 st.session_state.save_location = save_snapshot(snapshot, storage_token)
                 st.rerun()
-            except Exception:
-                st.error("保存できませんでした。前回の保存結果は変更していません。")
+            except Exception as exc:
+                try:
+                    save_local(snapshot)
+                    st.session_state.save_location = 'local'
+                except OSError:
+                    st.session_state.save_location = 'unsaved'
+                st.error(storage_failure_message(exc))
+        st.download_button("📥 この分析結果を保存", json.dumps(snapshot, ensure_ascii=False, indent=2),
+                           file_name="kabujiji_analysis.json", mime="application/json")
         if st.session_state.get('load_error'):
             st.warning("保存先の読み込みに失敗しました。一時保存があれば表示しています。")
     if res_df.empty:
