@@ -9,6 +9,8 @@ from pathlib import Path
 from datetime import timezone
 import json
 from result_store import load_snapshot, save_snapshot
+from price_data import fetch_history, PriceDataError
+from collections import Counter
 
 # --- 初期設定 ---
 st.set_page_config(page_title="アンチグラビティ・コア Pro+", layout="wide")
@@ -191,10 +193,8 @@ def backtest(hist, stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult
 def analyze_stock(ticker_code, company_name,
                   stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult):
     try:
-        tk   = yf.Ticker(f"{ticker_code}.T")
-        hist = tk.history(period="2y")
-        if len(hist) < 210:
-            return None
+        hist = fetch_history(ticker_code)
+        data_quality = dict(hist.attrs)
 
         hist['MA200']    = hist['Close'].rolling(200).mean()
         hist['RSI']      = calculate_rsi(hist)
@@ -220,8 +220,8 @@ def analyze_stock(ticker_code, company_name,
         bb_pos = ((current_price - float(latest['BB_lower'])) / bb_width * 100
                   if bb_width > 0 else np.nan)
 
-        if pd.isna(ma200):
-            return None
+        if not np.isfinite(ma200):
+            raise PriceDataError('calculation', '有効な日足から200日線を計算できませんでした')
         diff_pct = (current_price - ma200) / ma200 * 100
 
         # 直近3日以内にGCが発生していればOK
@@ -255,22 +255,11 @@ def analyze_stock(ticker_code, company_name,
 
         bt = backtest(hist, stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult)
 
-        try:
-            info      = tk.info
-            div_yield = info.get('dividendYield') or 0
-            per       = info.get('forwardPE', '-')
-        except:
-            div_yield = 0
-            per       = '-'
-
-        earnings_date = "未発表"
-        try:
-            cal = tk.calendar
-            if isinstance(cal, pd.DataFrame) and not cal.empty:
-                d = cal.loc['Earnings Date'].iloc[0] if 'Earnings Date' in cal.index else cal.iloc[0, 0]
-                earnings_date = d.strftime('%Y/%m/%d')
-        except:
-            pass
+        # Optional fundamentals must not increase requests or discard valid prices.
+        div_yield, per, earnings_date = None, '未取得', '未取得'
+        if data_quality.get('missing_latest') and buy_signal:
+            status = "👀 監視"
+            reasons.append("最新足の価格欠損：過去の有効足による参考判定")
 
         return {
             "コード":     ticker_code,
@@ -278,6 +267,8 @@ def analyze_stock(ticker_code, company_name,
             "判定":       status,
             "スコア":     score,
             "データ基準日": str(hist.index[-1].date()),
+            "取得注意": (f"最新日{data_quality['requested_last_date']}の価格欠損。以前の有効足を表示" if data_quality.get('missing_latest') else
+                         f"欠損・不正行を{data_quality.get('dropped_rows', 0)}本除外" if data_quality.get('dropped_rows') else ""),
             "現在値":     round(current_price, 1),
             "200日乖離":  f"{round(diff_pct, 2)}%",
             "RSI(14)":    round(rsi, 1),
@@ -287,7 +278,7 @@ def analyze_stock(ticker_code, company_name,
             "損切り価格": stop_price,
             "利確価格":   target_price,
             "RRレシオ":   f"1:{rr_ratio}",
-            "配当利回り": f"{round(div_yield * 100, 2)}%",
+            "配当利回り": "未取得",
             "次期決算":   earnings_date,
             "PER":        per,
             "根拠":       " / ".join(reasons) if reasons else "-",
@@ -297,8 +288,10 @@ def analyze_stock(ticker_code, company_name,
             "BT取引数":   bt["取引回数"] if bt else 0,
             "BT最大DD":   bt["最大DD"]   if bt else "-",
         }
-    except:
-        return None
+    except PriceDataError:
+        raise
+    except Exception as exc:
+        raise PriceDataError('calculation', f'指標計算に失敗しました（{type(exc).__name__}）') from exc
 
 # ================================================================
 # メイン画面
@@ -378,20 +371,50 @@ with col_b:
             st.error(f"⚠️ CSVに「コード」「銘柄名」列が見つかりません。検出された列: {list(df.columns)}")
         else:
             t_list = df[[c_col[0], n_col[0]]].dropna()
+            with st.expander("株価取得の接続確認"):
+                if st.button("キユーピー2809の価格取得を確認"):
+                    try:
+                        check = fetch_history('2809')
+                        st.success(f"価格取得成功：有効な日足{len(check)}本 ／ 基準日 {check.index[-1].date()}")
+                        if check.attrs.get('missing_latest'):
+                            st.warning(f"最新日{check.attrs['requested_last_date']}の価格が欠損しています。以前の有効足を使用します。")
+                    except PriceDataError as exc:
+                        st.error(str(exc))
             if st.button(f"🚀 {len(t_list)}銘柄を一括解析（バックテスト込み）"):
                 results    = []
+                failures = []
+                processed = 0
+                stopped = False
+                consecutive_failures = 0
                 bar        = st.progress(0)
                 status_txt = st.empty()
                 for i, (idx, row) in enumerate(t_list.iterrows()):
                     code = str(row[c_col[0]])
                     name = str(row[n_col[0]])
                     status_txt.text(f"解析中... {code} {name} ({i+1}/{len(t_list)})")
-                    res = analyze_stock(code, name, stop_pct, target_pct,
-                                        rsi_min, rsi_max, ma200_range, vol_mult)
-                    if res:
+                    try:
+                        res = analyze_stock(code, name, stop_pct, target_pct,
+                                            rsi_min, rsi_max, ma200_range, vol_mult)
                         results.append(res)
-                    bar.progress((i + 1) / len(t_list))
-                status_txt.text("✅ 完了！")
+                        consecutive_failures = 0
+                    except PriceDataError as exc:
+                        failures.append({'コード': code, '会社名': name, '種別': exc.kind, '理由': str(exc)})
+                        consecutive_failures += 1
+                        if exc.kind == 'rate_limit' or (exc.kind in ('network', 'empty', 'calculation') and consecutive_failures >= 3):
+                            stopped = True
+                    processed = i + 1
+                    bar.progress(processed / len(t_list))
+                    if stopped:
+                        break
+                if not results:
+                    status_txt.error("解析失敗：有効な結果を得られませんでした")
+                elif len(results) < len(t_list):
+                    status_txt.warning(f"一部のみ解析：{len(results)}/{len(t_list)}銘柄")
+                else:
+                    status_txt.success(f"解析完了：{len(results)}銘柄")
+                st.session_state.last_scan_diagnostics = {
+                    'target': len(t_list), 'processed': processed, 'success': len(results),
+                    'unprocessed': len(t_list) - processed, 'failures': failures}
                 if results:
                     frame = pd.DataFrame(results)
                     snapshot = {
@@ -402,6 +425,8 @@ with col_b:
                                      'stop_pct': stop_pct, 'target_pct': target_pct},
                         'target_count': len(t_list), 'analyzed_count': len(results),
                         'unavailable_count': len(t_list) - len(results),
+                        'scan_status': 'complete' if len(results) == len(t_list) else 'partial',
+                        'diagnostics': st.session_state.last_scan_diagnostics,
                         'rows': json.loads(frame.to_json(orient='records', force_ascii=False))}
                     st.session_state.analysis_results = frame
                     st.session_state.result_snapshot = snapshot
@@ -412,7 +437,21 @@ with col_b:
                         st.session_state.save_location = 'unsaved'
                         st.error("結果の保存に失敗しました。表示中の結果は閉じると失われる可能性があります。前回の保存結果は残しています。")
                 else:
-                    st.warning("今回は解析できた銘柄が0件でした。前回の保存結果を残します。株価の取得制限や履歴不足を確認してください。")
+                    if st.session_state.analysis_results is not None:
+                        st.warning("解析に失敗したため、前回の保存結果を表示します。今回の買い判定ではありません。")
+                    else:
+                        st.error("保存済みの結果もありません。下の取得診断に失敗理由を表示します。")
+
+diagnostics = st.session_state.get('last_scan_diagnostics')
+if diagnostics:
+    st.subheader("株価取得と解析の診断")
+    st.write(f"対象 {diagnostics['target']} ／ 解析成功 {diagnostics['success']} ／ 失敗 {len(diagnostics['failures'])} ／ 未処理 {diagnostics['unprocessed']}")
+    if diagnostics['failures']:
+        counts = Counter(item['理由'] for item in diagnostics['failures'])
+        for reason, count in counts.items():
+            st.write(f"{reason}：{count}銘柄")
+        with st.expander("解析できなかった銘柄"):
+            st.dataframe(pd.DataFrame(diagnostics['failures']), use_container_width=True)
 
 # ================================================================
 # 結果表示
@@ -426,6 +465,8 @@ if st.session_state.analysis_results is not None:
         dates = sorted({str(row.get('データ基準日')) for row in snapshot['rows'] if row.get('データ基準日')})
         if dates:
             st.caption("株価の基準日：" + '、'.join(dates) + " ｜ 保存結果です。当日の買いサインとは限りません。")
+        if snapshot.get('scan_status') == 'partial':
+            st.warning("一部の銘柄だけの保存結果です。全786銘柄の結果ではありません。")
         with st.expander("この結果を計算した条件"):
             st.json(snapshot.get('settings', {}))
         if snapshot['strategy_version'] != STRATEGY_VERSION:
