@@ -141,7 +141,7 @@ def confirmed_history(data, market):
         details.append(f"{quality['requested_last_date']} 価格欠損")
     if usable_day != market.session:
         details.append(f'{market.session}の確定足が未取得')
-    if len(data) > len(history) or market.state == '当日足の確定待ち':
+    if len(data) > len(history):
         details.append('未確定の日足を除外')
     if quality.get('cached_fallback'):
         details.append('取得済みデータを使用')
