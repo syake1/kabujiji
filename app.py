@@ -498,6 +498,11 @@ if st.session_state.analysis_results is not None:
                 st.session_state.save_location = save_snapshot(snapshot, storage_token)
                 st.rerun()
             except Exception as exc:
+                try:
+                    save_local(snapshot)
+                    st.session_state.save_location = 'local'
+                except OSError:
+                    st.session_state.save_location = 'unsaved'
                 st.error(storage_failure_message(exc))
         st.download_button("📥 この分析結果を保存", json.dumps(snapshot, ensure_ascii=False, indent=2),
                            file_name="kabujiji_analysis.json", mime="application/json")
