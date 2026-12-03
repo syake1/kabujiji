@@ -10,8 +10,9 @@ from pathlib import Path
 # --- 初期設定 ---
 st.set_page_config(page_title="アンチグラビティ・コア Pro+", layout="wide")
 
-if 'analysis_results' not in st.session_state:
+if st.session_state.get('strategy_version') != 'bb_lower_v1':
     st.session_state.analysis_results = None
+    st.session_state.strategy_version = 'bb_lower_v1'
 
 # --- サイドバー ---
 with st.sidebar:
@@ -21,8 +22,8 @@ with st.sidebar:
 
     st.markdown("---")
     st.subheader("🎯 スイング条件設定")
-    rsi_max     = st.slider("RSI 上限（過熱排除）",      50, 75,  65)
-    rsi_min     = st.slider("RSI 下限（下落排除）",      30, 55,  45)
+    rsi_max     = st.slider("RSI 上限（過熱排除）",      50, 75,  55)
+    rsi_min     = st.slider("RSI 下限（下落排除）",      20, 50,  30)
     ma200_range = st.slider("200日線乖離 上限 (%)",       1, 15,   7)
     vol_mult    = st.slider("出来高急増 倍率（5日平均比）", 1.0, 5.0, 1.5, step=0.1)
     stop_pct    = st.slider("損切りライン (%)",           1, 10,   4)
@@ -36,7 +37,9 @@ with st.sidebar:
 3. RSI **{rsi_min}〜{rsi_max}**
 4. MACD **上向き or GC**
 5. 出来高 **{vol_mult}倍以上**急増
-6. ボリンジャーバンド **中央〜上部**
+6. BB位置 **0〜25％（−2σ〜−1σ）** と **陽線・前日終値超え**は必須
+
+その他は加点式。8点以上かつ200日線条件を満たす銘柄を買い候補にします。
     """)
     st.markdown("---")
     if st.button("🔄 全データをリセット"):
@@ -64,6 +67,39 @@ def calculate_bb(data, window=20, num_std=2):
     mid = data['Close'].rolling(window).mean()
     std = data['Close'].rolling(window).std()
     return mid + num_std * std, mid, mid - num_std * std
+
+def evaluate_setup(price, ma200, rsi, macd, signal, gc, vol_ratio,
+                   bb_pos, previous_close, open_price,
+                   rsi_min, rsi_max, ma200_range, vol_mult):
+    """Live scan and historical entry use exactly the same lower-band rule."""
+    values = (price, ma200, rsi, macd, signal, vol_ratio, bb_pos,
+              previous_close, open_price)
+    if not all(np.isfinite(v) for v in values) or ma200 <= 0:
+        return 0, [], False
+    gap = (price / ma200 - 1) * 100
+    trend_ok = price > ma200 and 0 <= gap < ma200_range
+    lower_band = 0 <= bb_pos <= 25
+    rebound = price > previous_close and price > open_price
+    score, reasons = 0, []
+    if trend_ok:
+        score += 2; reasons.append("200日線上・乖離範囲内")
+    if rsi_min <= rsi <= rsi_max:
+        score += 2; reasons.append(f"RSI適正({rsi:.0f})")
+    if macd > signal:
+        score += 2; reasons.append("MACD上向き")
+    if gc:
+        score += 1; reasons.append("GC3日内")
+    if vol_ratio >= vol_mult:
+        score += 2; reasons.append(f"出来高急増({vol_ratio:.1f}x)")
+    if lower_band:
+        score += 1; reasons.append("BB下限付近")
+    if rebound:
+        reasons.append("陽線・前日終値超え")
+    if not lower_band:
+        reasons.append("買い対象外：BB下限付近ではない")
+    elif not rebound:
+        reasons.append("反発待ち")
+    return score, reasons, bool(score >= 8 and trend_ok and lower_band and rebound)
 
 # ================================================================
 # バックテスト
@@ -98,11 +134,13 @@ def backtest(hist, stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult
                     if _gp['MACD'] < _gp['Signal'] and _gc['MACD'] >= _gc['Signal']:
                         gc = True
                         break
-            if (price > ma200
-                    and 0 <= diff_pct < ma200_range
-                    and rsi_min <= rsi <= rsi_max
-                    and gc
-                    and vol_ratio >= vol_mult):
+            width = r['BB_upper'] - r['BB_lower']
+            position = (price - r['BB_lower']) / width * 100 if width > 0 else np.nan
+            _, _, buy_signal = evaluate_setup(
+                price, ma200, rsi, macd_val, sig_val, gc, vol_ratio,
+                position, prev['Close'], r['Open'],
+                rsi_min, rsi_max, ma200_range, vol_mult)
+            if buy_signal:
                 entry_price = hist.iloc[i + 1]['Open']
                 in_trade    = True
         else:
@@ -162,8 +200,9 @@ def analyze_stock(ticker_code, company_name,
         macd_val      = float(latest['MACD'])
         sig_val       = float(latest['Signal'])
         vol_ratio     = float(latest['VolRatio'])
-        bb_pos        = (current_price - float(latest['BB_lower'])) / \
-                        (float(latest['BB_upper']) - float(latest['BB_lower'])) * 100
+        bb_width = float(latest['BB_upper']) - float(latest['BB_lower'])
+        bb_pos = ((current_price - float(latest['BB_lower'])) / bb_width * 100
+                  if bb_width > 0 else np.nan)
 
         if pd.isna(ma200):
             return None
@@ -180,23 +219,12 @@ def analyze_stock(ticker_code, company_name,
                     break
         macd_label = "🟢 GC3日内" if gc_today else ("↑上" if macd_val > sig_val else "↓下")
 
-        # スコアリング
-        score   = 0
-        reasons = []
-        if current_price > ma200 and 0 <= diff_pct < ma200_range:
-            score += 2; reasons.append("200日線上")
-        if rsi_min <= rsi <= rsi_max:
-            score += 2; reasons.append(f"RSI適正({rsi:.0f})")
-        if macd_val > sig_val:
-            score += 2; reasons.append("MACD上向き")
-        if gc_today:
-            score += 1; reasons.append("GC本日")
-        if vol_ratio >= vol_mult:
-            score += 2; reasons.append(f"出来高急増({vol_ratio:.1f}x)")
-        if 40 <= bb_pos <= 80:
-            score += 1; reasons.append("BB中央帯")
+        score, reasons, buy_signal = evaluate_setup(
+            current_price, ma200, rsi, macd_val, sig_val, gc_today, vol_ratio,
+            bb_pos, float(prev['Close']), float(latest['Open']),
+            rsi_min, rsi_max, ma200_range, vol_mult)
 
-        if score >= 8:
+        if buy_signal:
             status = "🔥 買い候補"
         elif score >= 5:
             status = "👀 監視"
@@ -259,8 +287,8 @@ def analyze_stock(ticker_code, company_name,
 # メイン画面
 # ================================================================
 st.title("🚀 アンチグラビティ・コア Pro+")
-st.caption("初期版復元（2026年5月5日）｜ MACD・BB・出来高・損切り利確・バックテスト搭載")
-st.caption("当時の判定方式を復元：指標の加点合計8点以上を買い候補とする方式です。BB中央帯を加点します。")
+st.caption("BB下限の押し目版 ｜ Stocknote保存銘柄で分析")
+st.caption("BB下限付近（−2σ〜−1σ）で、陽線・前日終値超えを確認。BB中央より上では買い候補にしません。")
 
 col_a, col_b = st.columns(2)
 
@@ -386,8 +414,8 @@ if st.session_state.analysis_results is not None:
             }
         )
 
-        st.subheader("📈 初期版の参考バックテスト")
-        st.caption("買い候補のスコア判定とは条件が異なり、手数料・スリッページも未反映です。実運用の期待勝率ではありません。")
+        st.subheader("📈 BB下限ルールの参考バックテスト")
+        st.caption("現在の買い条件で計算します。手数料・スリッページ・窓開けは未反映で、実運用の期待勝率ではありません。新ルールの収益性は未検証です。")
         bt_cols = ['コード', '会社名', 'BT勝率', 'BT平均損益', 'BT取引数', 'BT最大DD', 'RRレシオ', '根拠']
         st.dataframe(buy_only[[c for c in bt_cols if c in buy_only.columns]], use_container_width=True)
 
@@ -403,7 +431,7 @@ if st.session_state.analysis_results is not None:
             except requests.RequestException:
                 st.error("Discordへの送信に失敗しました。Webhookと通信状況を確認してください。")
     else:
-        st.info("現在、初期版の条件を満たす買い候補はありません。")
+        st.info("現在、BB下限付近の買い条件を満たす銘柄はありません。")
 
     # 監視銘柄
     st.markdown("---")
