@@ -5,6 +5,7 @@ import yfinance as yf
 import requests
 import google.generativeai as genai
 from datetime import datetime
+from pathlib import Path
 
 # --- 初期設定 ---
 st.set_page_config(page_title="アンチグラビティ・コア Pro+", layout="wide")
@@ -305,7 +306,10 @@ with col_a:
 with col_b:
     st.subheader("📊 銘柄一括スキャン")
     files = st.file_uploader("SBIのCSVをアップロード（複数可）", type=['csv'], accept_multiple_files=True)
-    if files:
+    saved_path = Path(__file__).resolve().parent / "data" / "stocknote_universe.csv"
+    if not files and saved_path.is_file():
+        st.info("Stocknoteの保存銘柄を読み込み済みです。CSVを選ばずに分析できます。")
+    if files or saved_path.is_file():
         dfs = []
         for file in files:
             file.seek(0)
@@ -314,8 +318,13 @@ with col_b:
             except:
                 file.seek(0)
                 dfs.append(pd.read_csv(file, encoding='utf-8'))
-        df = pd.concat(dfs, ignore_index=True).drop_duplicates()
-        st.caption(f"📂 {len(files)}ファイル合計 {len(df)}銘柄を読み込みました")
+        if not files:
+            dfs.append(pd.read_csv(saved_path, dtype=str, encoding="utf-8-sig"))
+        df = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["コード"] if not files else None)
+        if not files:
+            st.caption(f"📂 Stocknoteの保存銘柄 {len(df)}銘柄｜株価は分析時に取得します")
+        else:
+            st.caption(f"📂 {len(files)}ファイル合計 {len(df)}銘柄を読み込みました")
 
         c_col = [c for c in df.columns if 'コード' in c]
         n_col = [c for c in df.columns if '銘柄名' in c]
