@@ -92,6 +92,12 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(result.index[-1].date().isoformat(), previous)
         self.assertIn('未確定の日足を除外', result.attrs['notice'])
 
+    def test_resumed_scan_prioritizes_symbols_without_a_cache(self):
+        with TemporaryDirectory() as tmp, patch.object(p, 'CACHE_DIR', Path(tmp)):
+            (Path(tmp) / '2809.json').touch()
+            order = p.cache_age_order([('2809', 'A'), ('7203', 'B')])
+            self.assertEqual(order, [('7203', 'B'), ('2809', 'A')])
+
     def test_rate_limit_reuses_earlier_price_cache(self):
         raw = bars()
         clean = p.clean_history(raw)

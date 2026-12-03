@@ -185,6 +185,20 @@ def save_cache(path, data, fetched_at):
             temp.unlink(missing_ok=True)
 
 
+def cache_age_order(tickers):
+    # A resumed scan gives the oldest and missing histories the first requests.
+    def last_fetch(ticker):
+        code = ticker[0]
+        if re.fullmatch(r'[0-9A-Z]{4,5}', code):
+            try:
+                return (CACHE_DIR / f'{code}.json').stat().st_mtime
+            except OSError:
+                pass
+        return 0.0
+
+    return sorted(tickers, key=last_fetch)
+
+
 def fetch_history(code, *, cache_only=False):
     global RATE_LIMIT_UNTIL
     if not re.fullmatch(r'[0-9A-Z]{4,5}', str(code)):

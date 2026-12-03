@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 import json
 from result_store import load_snapshot, save_snapshot, save_local, saved_time, slot_for, SLOTS
-from price_data import confirmed_history, fetch_history, market_day, PriceDataError
+from price_data import cache_age_order, confirmed_history, fetch_history, market_day, PriceDataError
 from collections import Counter
 
 # --- 初期設定 ---
@@ -324,7 +324,7 @@ def run_scan(tickers, settings, market):
     paused = ''
     network_errors = 0
     bar = st.progress(0)
-    for i, (code, name) in enumerate(tickers, 1):
+    for i, (code, name) in enumerate(cache_age_order(tickers), 1):
         bar.progress(i / len(tickers), text=f'{i}/{len(tickers)}　{code} {name}')
         try:
             results.append(analyze_stock(code, name, **settings, market=market, cache_only=bool(paused)))
@@ -354,6 +354,8 @@ def run_scan(tickers, settings, market):
                     continue
             failures.append({'コード': code, '会社名': name, '種別': exc.kind, '理由': str(exc)})
     bar.empty()
+    order = {code: i for i, (code, _) in enumerate(tickers)}
+    results.sort(key=lambda row: order[row['コード']])
     return results, {
         'target': len(tickers), 'success': len(results), 'failures': failures,
         'unprocessed': unprocessed, 'stale': sum(not row['最新確定足'] for row in results),
