@@ -160,7 +160,7 @@ def backtest(hist, stop_pct, target_pct, rsi_min, rsi_max, ma200_range, vol_mult
     wins     = arr[arr > 0]
     win_rate = len(wins) / len(arr) * 100
     avg_pnl  = arr.mean()
-    cum      = np.cumsum(arr)
+    cum      = np.concatenate(([0.0], np.cumsum(arr)))
     max_dd   = (cum - np.maximum.accumulate(cum)).min()
     return {
         "取引回数": len(arr),
