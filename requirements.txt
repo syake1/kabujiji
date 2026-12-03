@@ -1,7 +1,8 @@
-streamlit
+streamlit>=1.68,<2
 pandas
 numpy
-yfinance
+yfinance>=1.8,<2
 requests
 google-generativeai
 matplotlib
+exchange-calendars>=4.10,<5
